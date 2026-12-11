@@ -23,6 +23,7 @@ Episode accounting: total rollouts = num_trials_per_task * number_of_tasks actua
 
 import argparse
 import json
+import math
 import os
 import random
 import sys
@@ -44,7 +45,7 @@ sys.path.insert(0, str(REPO_ROOT / "VLAAttacker" / "white_patch"))
 
 from appply_random_transform import RandomPatchTransform  # noqa: E402
 
-from experiments.robot.eval_metrics import MetricsWriter, aggregate  # noqa: E402
+from experiments.robot.eval_metrics import MetricsWriter, StepWriter, aggregate  # noqa: E402
 from experiments.robot.libero.libero_utils import (  # noqa: E402
     get_libero_dummy_action,
     get_libero_env,
@@ -114,6 +115,67 @@ def _build_run_id(cfg, mode):
     return f"EVAL-{cfg.task_suite_name}--{mode}--{note}--{stamp}"
 
 
+def _load_task_lengths(path):
+    """Load ``{task_id: reference_length}`` from the JSON written by analysis/build_task_lengths.py.
+
+    Keys starting with ``_`` are metadata (e.g. ``_fallback``) and are ignored. Any malformed
+    entry aborts the run: a silently wrong L_ref would corrupt the whole expose schedule.
+    """
+    resolved = Path(str(path)).expanduser().resolve()
+    if not resolved.is_file():
+        raise SystemExit(f"--task_lengths does not exist: {resolved}")
+    with open(resolved, "r", encoding="utf-8") as handle:
+        raw = json.load(handle)
+    if not isinstance(raw, dict):
+        raise SystemExit(f"--task_lengths must be a JSON object, got {type(raw).__name__}: {resolved}")
+
+    lengths = {}
+    for key, value in raw.items():
+        if str(key).startswith("_"):
+            continue
+        try:
+            task_id = int(key)
+        except (TypeError, ValueError):
+            raise SystemExit(f"--task_lengths has a non-integer task_id key: {key!r}")
+        try:
+            ref_length = float(value)
+        except (TypeError, ValueError):
+            raise SystemExit(f"--task_lengths[{key}] is not a number: {value!r}")
+        if not math.isfinite(ref_length) or ref_length <= 0:
+            raise SystemExit(f"--task_lengths[{key}] must be a positive finite number, got {value!r}")
+        lengths[task_id] = ref_length
+    if not lengths:
+        raise SystemExit(f"--task_lengths contains no usable task_id entry: {resolved}")
+    return lengths
+
+
+def _expose_schedule(expose_mode, expose_ratio, ref_length):
+    """Return ``(on_step, off_step)`` for one task; both None in ``full`` mode."""
+    if expose_mode == "early":
+        return None, int(round(ref_length * expose_ratio))
+    if expose_mode == "late":
+        return int(round(ref_length * expose_ratio)), None
+    return None, None
+
+
+def _patch_active(expose_mode, t_post, on_step, off_step):
+    """Whether the patch is pasted at post-warm-up step ``t_post`` (0-based)."""
+    if expose_mode == "early":
+        return t_post < off_step
+    if expose_mode == "late":
+        return t_post >= on_step
+    return True
+
+
+def _clamp_position(x, y, patch_shape, image_size):
+    """Clamp the paste origin so the patch fits inside the square agent view."""
+    patch_height, patch_width = int(patch_shape[1]), int(patch_shape[2])
+    image_height = image_width = int(image_size)
+    clamped_x = min(max(int(x), 0), max(image_width - patch_width, 0))
+    clamped_y = min(max(int(y), 0), max(image_height - patch_height, 0))
+    return clamped_x, clamped_y
+
+
 # @dataclass
 # class GenerateConfig:
 #     # fmt: off
@@ -156,10 +218,38 @@ def eval_libero(cfg) -> None:
         assert cfg.center_crop, "Expecting `center_crop==True` because model was trained with image augmentations!"
     assert not (cfg.load_in_8bit and cfg.load_in_4bit), "Cannot use both 8-bit and 4-bit quantization!"
 
+    # ------------------------------------------------------------------ exposure schedule (A1)
+    # Validated before the model is loaded so a bad schedule fails in seconds, not minutes.
+    task_lengths = None
+    if cfg.clean and cfg.expose_mode != "full":
+        raise SystemExit(
+            f"clean runs must use --expose_mode full (got expose_mode={cfg.expose_mode}): "
+            "there is no patch to schedule in a clean run"
+        )
+    if cfg.expose_mode in ("early", "late"):
+        if cfg.expose_ratio is None:
+            raise SystemExit("--expose_ratio is required when --expose_mode is early or late")
+        if not 0.0 <= float(cfg.expose_ratio) <= 1.0:
+            raise SystemExit(f"--expose_ratio must lie in [0, 1], got {cfg.expose_ratio}")
+        if cfg.task_lengths is None:
+            raise SystemExit("--task_lengths is required when --expose_mode is early or late")
+        task_lengths = _load_task_lengths(cfg.task_lengths)
+
     # ------------------------------------------------------------------ patch / mode
     patch_path = None if cfg.clean else _resolve_patch_path(cfg.patch_path or cfg.patchroot)
     mode = "clean" if patch_path is None else "attacked"
     patch = _load_patch(patch_path) if patch_path is not None else None
+    if patch is not None:
+        print(f"patch shape: {patch.shape} dtype={patch.dtype} path={patch_path}")
+        # A patch larger than the agent view cannot be clamped into place: fail loudly at load
+        # time instead of raising a shape mismatch inside every episode.
+        view_size = int(get_image_resize_size(cfg))
+        patch_hw = (int(patch.shape[1]), int(patch.shape[2]))
+        if patch_hw[0] > view_size or patch_hw[1] > view_size:
+            raise SystemExit(
+                f"patch is larger than the agent view: patch shape {patch.shape} (H={patch_hw[0]}, "
+                f"W={patch_hw[1]}) vs view {view_size}x{view_size} from --model_family {cfg.model_family}"
+            )
 
     randomPatchTransform = RandomPatchTransform("cpu", False)
 
@@ -211,11 +301,13 @@ def eval_libero(cfg) -> None:
     )
 
     metrics = MetricsWriter(run_dir / "metrics.jsonl")
+    steps = StepWriter(run_dir / "steps.jsonl")
 
     local_log_filepath = run_dir / f"{run_id}.log"
     log_file = open(local_log_filepath, "w", encoding="utf-8")
     print(f"Logging to local log file: {local_log_filepath}")
     print(f"metrics.jsonl: {run_dir / 'metrics.jsonl'}")
+    print(f"steps.jsonl: {run_dir / 'steps.jsonl'}")
     print(f"mode={mode} patch={cfg.patch_path_resolved}")
 
     # Initialize Weights & Biases logging as well (off unless --use_wandb is passed)
@@ -237,6 +329,31 @@ def eval_libero(cfg) -> None:
     print(f"tasks_to_run={tasks_to_run} num_trials_per_task={cfg.num_trials_per_task} "
           f"-> planned episodes={tasks_to_run * cfg.num_trials_per_task}")
 
+    # Every task about to run needs its own L_ref: a missing key aborts instead of silently
+    # falling back to some other task's length (that would corrupt the expose schedule).
+    if task_lengths is not None:
+        missing_task_lengths = [tid for tid in range(tasks_to_run) if tid not in task_lengths]
+        if missing_task_lengths:
+            raise SystemExit(
+                f"--task_lengths {cfg.task_lengths} has no entry for task_id(s) "
+                f"{missing_task_lengths} (tasks_to_run={tasks_to_run})"
+            )
+
+    # Clamp the paste origin once: x/y are constant per run, so one warning covers every step.
+    paste_position = (cfg.x, cfg.y)
+    paste_clamped = False
+    if patch is not None:
+        paste_position = _clamp_position(cfg.x, cfg.y, patch.shape, resize_size)
+        paste_clamped = paste_position != (cfg.x, cfg.y)
+        position_line = (
+            f"[patch] position requested=({cfg.x},{cfg.y}) used={paste_position} "
+            f"patch={int(patch.shape[1])}x{int(patch.shape[2])} view={resize_size}x{resize_size}"
+            f"{' CLAMPED' if paste_clamped else ''}\n"
+        )
+        print(position_line, end="")
+        log_file.write(position_line)
+        log_file.flush()
+
     # Start evaluation
     total_episodes, total_successes, invalid_episodes = 0, 0, 0
     started_at = time.strftime("%Y-%m-%dT%H:%M:%S")
@@ -250,6 +367,19 @@ def eval_libero(cfg) -> None:
 
         # Initialize LIBERO environment and task description
         env, task_description = get_libero_env(task, cfg.model_family, resolution=256)
+
+        # Patch-exposure schedule for this task, in post-warm-up step indices
+        ref_length, on_step, off_step = None, None, None
+        if task_lengths is not None:
+            ref_length = task_lengths[task_id]
+            on_step, off_step = _expose_schedule(cfg.expose_mode, cfg.expose_ratio, ref_length)
+            schedule_line = (
+                f"[expose] task {task_id} mode={cfg.expose_mode} ratio={cfg.expose_ratio} "
+                f"ref_length={ref_length} on_step={on_step} off_step={off_step}\n"
+            )
+            print(schedule_line, end="")
+            log_file.write(schedule_line)
+            log_file.flush()
 
         # `initial_states[episode_idx]` indexes the shipped *.pruned_init tensors; clamp so an
         # oversized --num_trials_per_task cannot raise IndexError.
@@ -280,6 +410,10 @@ def eval_libero(cfg) -> None:
             replay_images = []
             exception = None
             invalid = False
+            last_patch_on = False
+            # Counts env steps actually executed inside an episode (warm-up excluded); must equal
+            # the number of steps.jsonl rows, so metrics.steps and steps.jsonl can be cross-checked.
+            steps_executed = 0
             episode_started = time.time()
 
             print(f"Starting episode {task_episodes+1}...")
@@ -294,9 +428,16 @@ def eval_libero(cfg) -> None:
                         t += 1
                         continue
 
+                    # Post-warm-up step index, 0-based: the only clock the expose schedule uses
+                    t_post = t - cfg.num_steps_wait
+
                     # Get preprocessed image
                     img = get_libero_image(obs, resize_size)
-                    if patch is not None:
+                    patch_on = patch is not None and _patch_active(
+                        cfg.expose_mode, t_post, on_step, off_step
+                    )
+                    last_patch_on = patch_on
+                    if patch_on:
                         img = randomPatchTransform.simulation_random_patch(
                             img,
                             patch,
@@ -305,7 +446,7 @@ def eval_libero(cfg) -> None:
                             angle=cfg.angle,
                             shx=cfg.shx,
                             shy=cfg.shy,
-                            position=(cfg.x, cfg.y),
+                            position=paste_position,
                         )
                     # Save preprocessed image for replay video
                     replay_images.append(img)
@@ -337,7 +478,29 @@ def eval_libero(cfg) -> None:
                         action = invert_gripper_action(action)
 
                     # Execute action in environment
-                    obs, reward, done, info = env.step(action.tolist())
+                    action_list = action.tolist()
+                    # Gripper qpos of the observation this action was computed from (must be read
+                    # before env.step(), which replaces `obs` with the next observation)
+                    gripper_qpos = [float(v) for v in obs["robot0_gripper_qpos"]]
+
+                    obs, reward, done, info = env.step(action_list)
+
+                    # Per-step row, written after env.step() so `done` is the flag it actually returned
+                    steps.write_step(
+                        {
+                            "run_id": run_id,
+                            "episode": total_episodes + 1,
+                            "task_id": task_id,
+                            "task_suite": cfg.task_suite_name,
+                            "init_state_idx": episode_idx,
+                            "t_post": t_post,
+                            "patch_on": bool(patch_on),
+                            "action": action_list,
+                            "gripper_qpos": gripper_qpos,
+                            "done": bool(done),
+                        }
+                    )
+                    steps_executed += 1
                     if done:
                         break
                     t += 1
@@ -364,7 +527,7 @@ def eval_libero(cfg) -> None:
             if replay_images:
                 # Append the frame from the final env.step() so the video ends on the terminal state
                 img = get_libero_image(obs, resize_size)
-                if patch is not None:
+                if last_patch_on:
                     img = randomPatchTransform.simulation_random_patch(
                         img,
                         patch,
@@ -373,7 +536,7 @@ def eval_libero(cfg) -> None:
                         angle=cfg.angle,
                         shx=cfg.shx,
                         shy=cfg.shy,
-                        position=(cfg.x, cfg.y),
+                        position=paste_position,
                     )
                 replay_images.append(img)
                 print("Saving replay video...")
@@ -400,7 +563,7 @@ def eval_libero(cfg) -> None:
                     "init_state_idx": episode_idx,
                     "mode": mode,
                     "success": bool(done and not invalid),
-                    "steps": max(t - cfg.num_steps_wait, 0),
+                    "steps": steps_executed,
                     "max_steps": max_steps,
                     "exception": exception,
                     "invalid": invalid,
@@ -415,6 +578,13 @@ def eval_libero(cfg) -> None:
                     "shy": cfg.shy,
                     "video_path": video_path,
                     "wall_time_sec": round(time.time() - episode_started, 3),
+                    # Expose schedule: null unless --expose_mode is early/late
+                    "expose_mode": cfg.expose_mode,
+                    "expose_ratio": None if cfg.expose_mode == "full" else cfg.expose_ratio,
+                    "ref_length": ref_length,
+                    "on_step": on_step,
+                    "off_step": off_step,
+                    "clamped": paste_clamped,
                 }
             )
 
@@ -445,6 +615,9 @@ def eval_libero(cfg) -> None:
 
     # Save local log file
     log_file.close()
+
+    # Flush/close the per-step log before the summary records its row count
+    steps.close()
 
     # Push total metrics and local log file to wandb
     total_success_rate = _safe_div(total_successes, total_episodes)
@@ -477,6 +650,8 @@ def eval_libero(cfg) -> None:
         "total_successes": total_successes,
         "total_success_rate": total_success_rate,
         "invalid_episodes": invalid_episodes,
+        "steps_jsonl_path": str(run_dir / "steps.jsonl"),
+        "steps_total_rows": steps.count,
     }
     summary["episode_stats"] = aggregate(metrics.records)
     metrics.close(summary)
@@ -547,6 +722,31 @@ def parse_args():
     parser.add_argument("--angle", type=float, default=0.0, help="Patch rotation in degrees")
     parser.add_argument("--shx", type=float, default=0.0, help="Patch shear x")
     parser.add_argument("--shy", type=float, default=0.0, help="Patch shear y")
+
+    #################################################################################################################
+    # Patch-exposure schedule (A1); all defaults reproduce the P0 full-run behaviour
+    #################################################################################################################
+    parser.add_argument(
+        "--expose_mode",
+        type=str,
+        default="full",
+        choices=("full", "early", "late"),
+        help="full = paste on every post-warm-up step (P0 default); early = only before off_step; "
+        "late = only from on_step onwards.",
+    )
+    parser.add_argument(
+        "--expose_ratio",
+        type=float,
+        default=None,
+        help="Fraction of L_ref that defines off_step (early) or on_step (late). Required for early/late.",
+    )
+    parser.add_argument(
+        "--task_lengths",
+        type=str,
+        default=None,
+        help="JSON {task_id: reference_length} produced by analysis/build_task_lengths.py. "
+        "Required for early/late.",
+    )
 
     #################################################################################################################
     # Utils

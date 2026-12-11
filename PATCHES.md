@@ -521,3 +521,96 @@ PY
 | Gradio / 实验矩阵 / 防御对比 | 未实现 | 第二阶段 |
 | TMA / UADA / UPA 生成链路（wrappers、`white_patch/*.py` 训练侧） | 未改，仅 P-01 的缩进修复涉及 `appply_random_transform.py` | 26 组 `patch.pt` 当黑盒输入 |
 | BridgeData V2 / LIBERO 演示数据集 | 未下载 | 本单不重训、不改 loss、不换模型 |
+
+---
+
+## 7. 第二阶段改动记录：贴片暴露调度与逐步落盘（2026-12-09）
+
+> 变更归属：命令 1（A1/A2/A3）与命令 3（C1）。口径以 `docs/EXPERIMENT_PLAN.md` v2 为准；
+> 默认参数（`--expose_mode full`）下 rollout 行为与 P0 一致，仅新增产物与字段。
+
+### P-12 贴片暴露调度三参数与门控语义（新增）
+
+**文件**：`experiments/robot/libero/run_libero_eval_args_geo_batch.py`
+
+| 参数 | 取值 | 说明 |
+|---|---|---|
+| `--expose_mode` | `full`（默认）/ `early` / `late` | `full` 等价 P0 现状 |
+| `--expose_ratio` | float | early/late 必填，限定 `[0,1]` |
+| `--task_lengths` | JSON 路径 | early/late 必填，`{task_id: L_ref}` |
+
+门控语义：正式步 `t_post = t - num_steps_wait`（从 0 计，warm-up 不计）。`early`：`t_post < off_step` 时注入；`late`：`t_post >= on_step` 时注入；`off_step = on_step = round(r × L_ref)`。`L_ref` 按 `task_id` 读自 `--task_lengths`。
+
+校验：early/late 缺参数、`r ∉ [0,1]`、某待跑 `task_id` 无条目、`--clean` 与 early/late 同时出现 —— 全部 `SystemExit`，禁止静默回退。
+
+**原因**：时间维度是本课题主轴，必须在评测脚本内成为受控条件而非事后人为切段。
+
+---
+
+### P-13 `steps.jsonl` 逐步落盘（新增）
+
+**文件**：`experiments/robot/libero/run_libero_eval_args_geo_batch.py`、`experiments/robot/eval_metrics.py`（`StepWriter`）
+
+一正式步一行，写在 `env.step()` **之后**；固定字段：
+
+```
+run_id, episode, task_id, task_suite, init_state_idx, t_post,
+patch_on, action(7), gripper_qpos(2), done
+```
+
+`action` 为本步实际执行的命令；`gripper_qpos` 取计算该动作的观测（`env.step` 之前）；`done` 为该步 `env.step` 返回的终止标志（每 episode 至多一行 `true`）。每行 `flush`、不逐行 `fsync`。`summary.json` 记 `steps_jsonl_path` 与 `steps_total_rows`。
+
+**QA 不变量**：每 episode 行数 == `metrics.jsonl` 的 `steps`（`invalid=true` 除外），失配则该条件整批重跑。
+
+**原因**：轨迹偏差、恢复时间、抓取时序等分析无法从逐 episode 汇总反推，必须逐步留痕。
+
+---
+
+### P-14 `metrics.jsonl` 追加 6 字段
+
+**文件**：`experiments/robot/eval_metrics.py`
+
+新增 `expose_mode` / `expose_ratio` / `ref_length` / `on_step` / `off_step` / `clamped`，追加在既有 23 字段之后。`full` 模式下前 5 项为 `null`，`clamped` 恒为布尔值。新建 `OPTIONAL_EPISODE_FIELDS`，缺省时写 `null` 而非 `KeyError`，故 P0 调用方无需改动。
+
+**原因**：条件可复现需要把调度参数写进逐条记录，而不是只留在 `config.json` 与目录名里。
+
+---
+
+### P-15 `steps` 计数差一修复
+
+**文件**：`experiments/robot/libero/run_libero_eval_args_geo_batch.py`
+
+改前：`"steps": max(t - num_steps_wait, 0)` —— `t` 在 `done` 时提前 `break` 未自增，终止步漏记 1。
+改后：episode 内 `steps_executed` 逐次 `env.step` 计数（warm-up 与异常步不计），`"steps": steps_executed`。
+
+**原因**：与 P-13 的 QA 不变量配套；旧口径下 success 型 episode 的行数与 `steps` 恒差 1。历史 `p0-*` 产物为旧口径，不进入注册矩阵。
+
+---
+
+### P-16 贴片越界 clamp 与超视野防护
+
+**文件**：`experiments/robot/libero/run_libero_eval_args_geo_batch.py`
+
+粘贴原点按贴片实测宽高夹取 `x ∈ [0, 224−W]`、`y ∈ [0, 224−H]`；发生夹取时打印 warning 并置 `clamped=true`（episode 级）。加载 patch 后若 `H` 或 `W > resize_size`，立即 `SystemExit` 并打印 patch shape 与视野尺寸。
+
+**原因**：`simulation_random_patch` 无边界检查，越界会以形状不匹配的 `RuntimeError` 出现，被记成 `invalid` 而不是配置错误。
+
+---
+
+### P-17 `--clean` 与调度互斥校验
+
+**文件**：`experiments/robot/libero/run_libero_eval_args_geo_batch.py`
+
+`--clean` 且 `--expose_mode != full` 时 `SystemExit`，报错写明"clean 运行必须使用 `--expose_mode full`"。
+
+**原因**：clean 运行没有贴片，带调度参数只会产出语义含混的 metrics 行。
+
+---
+
+### P-18 新增分析脚本：参考长度生成
+
+**文件**：`analysis/build_task_lengths.py`（新增，纯标准库，可单机运行）
+
+从 clean 运行的 `metrics.jsonl` 取每任务成功 episode 的 `steps` 中位数作为 `L_ref`；某任务无成功 episode 时用全套件中位数回退并在 `_fallback` 列表标记；无任何成功时拒绝生成。产物供 P-12 的 `--task_lengths` 使用。
+
+**原因**：`off_step`/`on_step` 依赖 `L_ref`，该值必须由冻结的 clean 产物一次性生成，不能事后用 attacked 结果重算。
