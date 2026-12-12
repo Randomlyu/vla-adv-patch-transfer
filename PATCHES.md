@@ -614,3 +614,27 @@ patch_on, action(7), gripper_qpos(2), done
 从 clean 运行的 `metrics.jsonl` 取每任务成功 episode 的 `steps` 中位数作为 `L_ref`；某任务无成功 episode 时用全套件中位数回退并在 `_fallback` 列表标记；无任何成功时拒绝生成。产物供 P-12 的 `--task_lengths` 使用。
 
 **原因**：`off_step`/`on_step` 依赖 `L_ref`，该值必须由冻结的 clean 产物一次性生成，不能事后用 attacked 结果重算。
+
+---
+
+## 8. 第三阶段改动记录：噪声地板生成与权重修复自动化（2026-12-12）
+
+### P-19 新增脚本：随机噪声地板贴片生成
+
+**文件**：`scripts/generate_noise_patch.py`（新增，依赖 torch + numpy，仅 CPU 张量运算）
+
+读取参考贴片 `adversarial_patches/simulation/untargeted/UPA-dof1~3-b9972dd8-.../patch.pt`（只读），打印其 shape / dtype / min / max，按同一形状、dtype 与数值约定采样均匀噪声（参考张量为 [0,1] 时用 `torch.rand`），固定种子 `20261212`（torch 与 numpy 同设），输出到新目录 `adversarial_patches/simulation/untargeted/RandomNoise-floor-seed20261212/`：`patch.pt`（`pickle_protocol=2`，便于云端旧版 torch 读取）、`patch.png`（可视化记录）、`generation_info.json`（种子、参考贴片路径与 md5、形状、dtype、数值范围、环境版本）。生成后复算参考贴片 md5 并打印一致性。
+
+**解禁说明**：本项目首次在 `adversarial_patches/` 下新建目录，仅此一次；既有贴片文件与目录零改动，生成前后参考贴片 md5 一致（`fc8a1ba4...`）。产物为一次性静态文件，不参与训练与优化，只作实验 `P1-N1` 的「无优化贴片」地板参照。
+
+**原因**：噪声地板需要一个与主力贴片同尺寸、同量纲的张量，否则位置与时间条件的对照会混入尺寸差异。
+
+---
+
+### P-20 新增脚本：下载权重的修复自动化
+
+**文件**：`scripts/fix_ckpt.py`（新增，纯标准库）
+
+`--ckpt_dir` 必填、`--repo_root` 默认取脚本上两级目录。流程：校验目录含 `config.json` 与 `preprocessor_config.json`，且有权重分片或 index（`model.safetensors.index.json` / `pytorch_model.bin.index.json` / `*.safetensors|*.bin|*.pt|*.pth`），缺则 `SystemExit`；从 `<repo_root>/prismatic/extern/hf/` 复制 `configuration_prismatic.py` / `modeling_prismatic.py` / `processing_prismatic.py` 三件（复制前打印源与目标字节数、是否覆盖）；首次改写前备份 `*.bak`（已存在则跳过，保证幂等）；对两份 JSON 的 `auto_map` 逐键打印 `before -> after`，只保留最后一个 `--` 之后的部分，已是纯类路径则跳过；结束打印三件套存在性与最终 `auto_map`。不联网、不加载模型、不触碰权重分片。
+
+**原因**：阶段二需按 `object -> goal -> 10` 顺序下载三份权重，每份都要重复同一套「补三件套 + 改 `auto_map`」操作，手工做易漏且不可复现；该脚本把这一步变成一条命令，并使重复执行不产生副作用。

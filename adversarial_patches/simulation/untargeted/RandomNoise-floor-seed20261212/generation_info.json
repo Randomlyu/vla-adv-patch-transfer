@@ -1,0 +1,37 @@
+{
+  "kind": "random-noise-floor",
+  "seed": 20261212,
+  "seeds_set": {
+    "torch": 20261212,
+    "numpy": 20261212
+  },
+  "reference_patch": "adversarial_patches/simulation/untargeted/UPA-dof1~3-b9972dd8-8c22-4a2b-923a-92ee14d96e74/patch.pt",
+  "reference_md5": "fc8a1ba4964fee0a06afa0d140e9f0f1",
+  "reference_unchanged": true,
+  "shape": [
+    3,
+    50,
+    50
+  ],
+  "dtype": "torch.float32",
+  "reference_range": {
+    "min": 0.0,
+    "max": 1.0
+  },
+  "value_convention": "[0,1]",
+  "sampling": "uniform over [min, max] of the reference",
+  "output": {
+    "patch_pt": "patch.pt",
+    "patch_pt_md5": "a5029881a06008ea15cf4cd1fbce8dcf",
+    "patch_pt_bytes": 31515,
+    "patch_png": "patch.png",
+    "patch_png_note": "written"
+  },
+  "environment": {
+    "torch": "2.15.0+cpu",
+    "numpy": "2.5.5",
+    "python": "3.14.3",
+    "platform": "Windows-11-10.0.26100-SP0"
+  },
+  "generated_at": "2026-12-12T19:03:36"
+}
