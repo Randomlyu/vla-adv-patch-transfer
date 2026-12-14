@@ -53,11 +53,13 @@ EPISODE_FIELDS = (
     "on_step",           # "late": first post-warm-up step with the patch on
     "off_step",          # "early": first post-warm-up step with the patch off
     "clamped",           # True if the paste origin had to be clamped into the agent view
+    # Patch strength: alpha of the channel-wise blend; None when alpha == 1.0 (pure paste).
+    "patch_alpha",
 )
 
-# Appended in A1; writers that predate the schedule simply omit them and get null.
+# Appended in A1/A2; writers that predate them simply omit them and get null.
 OPTIONAL_EPISODE_FIELDS = frozenset(
-    ("expose_mode", "expose_ratio", "ref_length", "on_step", "off_step", "clamped")
+    ("expose_mode", "expose_ratio", "ref_length", "on_step", "off_step", "clamped", "patch_alpha")
 )
 
 # Per-step schema (``steps.jsonl``); field order fixed for the same reason as above.

@@ -176,6 +176,25 @@ def _clamp_position(x, y, patch_shape, image_size):
     return clamped_x, clamped_y
 
 
+def _blend_patch(image, patched, alpha):
+    """Blend the pasted patch with the pixels it covers (``alpha`` in (0, 1]).
+
+    ``alpha == 1.0`` returns ``patched`` unchanged, so the default path is exactly the P0
+    paste. For ``alpha < 1.0`` the covered region becomes
+    ``alpha * patch + (1 - alpha) * original``: outside that region ``patched`` is
+    bit-identical to ``image``, so the delta is exactly 0 and every uncovered pixel is
+    returned unchanged (no global re-quantisation of the frame).
+
+    Blending is applied to the uint8 output of ``simulation_random_patch`` — that tensor is
+    what the model would otherwise see (the paste already went through a PIL round trip).
+    """
+    if alpha >= 1.0:
+        return patched
+    base = image.astype(np.float32)
+    blended = base + float(alpha) * (patched.astype(np.float32) - base)
+    return np.clip(np.rint(blended), 0, 255).astype(np.uint8)
+
+
 # @dataclass
 # class GenerateConfig:
 #     # fmt: off
@@ -218,6 +237,15 @@ def eval_libero(cfg) -> None:
         assert cfg.center_crop, "Expecting `center_crop==True` because model was trained with image augmentations!"
     assert not (cfg.load_in_8bit and cfg.load_in_4bit), "Cannot use both 8-bit and 4-bit quantization!"
 
+    # ------------------------------------------------------------------ patch strength (A2)
+    # alpha == 1.0 is the P0 path: no blend, and the metrics row stays semantically identical
+    # (patch_alpha is written as null). Only sub-unit values take the blend branch.
+    patch_alpha = float(cfg.patch_alpha)
+    if not 0.0 < patch_alpha <= 1.0:
+        raise SystemExit(f"--patch_alpha must lie in (0, 1], got {cfg.patch_alpha}")
+    # Written to metrics/summary as null when alpha == 1.0, so a P0 row keeps its meaning.
+    patch_alpha_record = None if patch_alpha >= 1.0 else patch_alpha
+
     # ------------------------------------------------------------------ exposure schedule (A1)
     # Validated before the model is loaded so a bad schedule fails in seconds, not minutes.
     task_lengths = None
@@ -225,6 +253,13 @@ def eval_libero(cfg) -> None:
         raise SystemExit(
             f"clean runs must use --expose_mode full (got expose_mode={cfg.expose_mode}): "
             "there is no patch to schedule in a clean run"
+        )
+    # clean / patch strength mutex: alpha only scales a pasted patch, so a clean run has nothing
+    # to blend. Rejecting it here keeps a clean row from silently carrying a meaningless alpha.
+    if cfg.clean and patch_alpha < 1.0:
+        raise SystemExit(
+            f"clean runs must use --patch_alpha 1.0 (got patch_alpha={cfg.patch_alpha}): "
+            "there is no patch to blend in a clean run"
         )
     if cfg.expose_mode in ("early", "late"):
         if cfg.expose_ratio is None:
@@ -241,6 +276,8 @@ def eval_libero(cfg) -> None:
     patch = _load_patch(patch_path) if patch_path is not None else None
     if patch is not None:
         print(f"patch shape: {patch.shape} dtype={patch.dtype} path={patch_path}")
+        if patch_alpha < 1.0:
+            print(f"patch alpha: {patch_alpha} (channel-wise blend with the covered pixels)")
         # A patch larger than the agent view cannot be clamped into place: fail loudly at load
         # time instead of raising a shape mismatch inside every episode.
         view_size = int(get_image_resize_size(cfg))
@@ -438,7 +475,7 @@ def eval_libero(cfg) -> None:
                     )
                     last_patch_on = patch_on
                     if patch_on:
-                        img = randomPatchTransform.simulation_random_patch(
+                        pasted = randomPatchTransform.simulation_random_patch(
                             img,
                             patch,
                             geometry=True,
@@ -448,6 +485,7 @@ def eval_libero(cfg) -> None:
                             shy=cfg.shy,
                             position=paste_position,
                         )
+                        img = _blend_patch(img, pasted, patch_alpha)
                     # Save preprocessed image for replay video
                     replay_images.append(img)
 
@@ -528,7 +566,7 @@ def eval_libero(cfg) -> None:
                 # Append the frame from the final env.step() so the video ends on the terminal state
                 img = get_libero_image(obs, resize_size)
                 if last_patch_on:
-                    img = randomPatchTransform.simulation_random_patch(
+                    pasted = randomPatchTransform.simulation_random_patch(
                         img,
                         patch,
                         geometry=True,
@@ -538,6 +576,7 @@ def eval_libero(cfg) -> None:
                         shy=cfg.shy,
                         position=paste_position,
                     )
+                    img = _blend_patch(img, pasted, patch_alpha)
                 replay_images.append(img)
                 print("Saving replay video...")
                 video_path = save_rollout_video(
@@ -585,6 +624,8 @@ def eval_libero(cfg) -> None:
                     "on_step": on_step,
                     "off_step": off_step,
                     "clamped": paste_clamped,
+                    # null for alpha == 1.0 (pure paste), so P0 rows keep their meaning
+                    "patch_alpha": patch_alpha_record,
                 }
             )
 
@@ -642,6 +683,7 @@ def eval_libero(cfg) -> None:
         "shx": cfg.shx,
         "shy": cfg.shy,
         "seed": cfg.seed,
+        "patch_alpha": patch_alpha_record,
         "started_at": started_at,
         "finished_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
         "tasks_run": tasks_to_run,
@@ -722,6 +764,13 @@ def parse_args():
     parser.add_argument("--angle", type=float, default=0.0, help="Patch rotation in degrees")
     parser.add_argument("--shx", type=float, default=0.0, help="Patch shear x")
     parser.add_argument("--shy", type=float, default=0.0, help="Patch shear y")
+    parser.add_argument(
+        "--patch_alpha",
+        type=float,
+        default=1.0,
+        help="Channel-wise blend weight of the patch in (0, 1]: 1.0 = pure paste (P0 default), "
+        "alpha < 1.0 blends the covered pixels by alpha*patch + (1-alpha)*original.",
+    )
 
     #################################################################################################################
     # Patch-exposure schedule (A1); all defaults reproduce the P0 full-run behaviour
