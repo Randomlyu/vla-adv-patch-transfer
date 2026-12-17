@@ -204,3 +204,6 @@ id_ed25519*
 !adversarial_patches/
 !adversarial_patches/**
 !prismatic/vla/action_tokenizer.py
+
+# Local probe driver (scp-only, not tracked)
+scripts/stage2_alpha_probe.sh
