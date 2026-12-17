@@ -47,7 +47,7 @@ EPISODE_FIELDS = (
     "video_path",
     "wall_time_sec",
     # Patch-exposure schedule (A1). All None in ``full`` mode, so old rows keep the same meaning.
-    "expose_mode",       # "full" | "early" | "late"
+    "expose_mode",       # None | "early" | "late" (full mode records None)
     "expose_ratio",
     "ref_length",        # L_ref read from --task_lengths for this task_id
     "on_step",           # "late": first post-warm-up step with the patch on

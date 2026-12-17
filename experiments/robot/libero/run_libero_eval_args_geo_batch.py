@@ -618,7 +618,7 @@ def eval_libero(cfg) -> None:
                     "video_path": video_path,
                     "wall_time_sec": round(time.time() - episode_started, 3),
                     # Expose schedule: null unless --expose_mode is early/late
-                    "expose_mode": cfg.expose_mode,
+                    "expose_mode": None if cfg.expose_mode == "full" else cfg.expose_mode,
                     "expose_ratio": None if cfg.expose_mode == "full" else cfg.expose_ratio,
                     "ref_length": ref_length,
                     "on_step": on_step,
