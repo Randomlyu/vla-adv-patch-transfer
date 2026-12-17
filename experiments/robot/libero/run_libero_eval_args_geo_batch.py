@@ -340,7 +340,7 @@ def eval_libero(cfg) -> None:
     metrics = MetricsWriter(run_dir / "metrics.jsonl")
     steps = StepWriter(run_dir / "steps.jsonl")
 
-    local_log_filepath = run_dir / f"{run_id}.log"
+    local_log_filepath = run_dir / f"{run_dir.name}.log"
     log_file = open(local_log_filepath, "w", encoding="utf-8")
     print(f"Logging to local log file: {local_log_filepath}")
     print(f"metrics.jsonl: {run_dir / 'metrics.jsonl'}")
