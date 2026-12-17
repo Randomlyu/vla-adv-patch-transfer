@@ -545,6 +545,15 @@ v2 把任务维度写成与时间、空间并列的第三根轴；v3 改为**解
 | 备份 | 每完成一个目标切片，`runs/` 与 `summary.json` 打包上传对象存储；删权重前必须完成备份 |
 | 视频 | 仅保留稀疏采样条件（full / 锚点 / 两端位置），不做全量录制 |
 
+### 7.5 产物归档与命名规范（v3.2 增补，工程组织事项，非实验条件变更，不升版本号）
+
+- **run_id 模板**：`<category>/<stage-suite>/<axis>/<patch>/<name>`
+- **取值**：`category ∈ {formal, probes, smoke, legacy}`；`stage-suite ∈ {stage1-spatial, stage2-object, stage2-goal, stage2-libero10}`；`axis ∈ {time, spatial, probe}`；`patch ∈ {upa, uada, noise, null}`（clean 条件无贴片，记 `null`）。
+- **name 规则**：`clean`（基线）/ `t<编号>-<mode>[-r<比例三位>]`（时间条件，如 `t2-early-r025`）/ `s-x<三位>-y<三位>`（位置点，如 `s-x010-y010`）/ `probe-<mode>[-r<比例三位>|-a<alpha三位>]`（探针，如 `probe-early-r025`、`probe-full-a050`）/ `check-a<alpha三位>`（§3.7 快探）。数字一律补零三位保证排序；run_id 全局唯一。
+- **字段与目录**：`metrics.jsonl`、`steps.jsonl`、`summary.json`、`config.json` 的 `run_id` 均为完整相对路径（含斜杠）；目录 basename 为 `run_id` 末段，本地日志文件名为 `<basename>.log`。
+- **阶段一 clean 归档特例**：路径为 `runs/formal/stage1-spatial/clean/s1-time-clean-spatial/`；`task_lengths.json` 在该目录内，后续 early/late 条件的 `--task_lengths` 参数一律用 `runs/formal/stage1-spatial/clean/s1-time-clean-spatial/task_lengths.json`。
+- **落盘与清单**：评测脚本以 `runs/{run_id}` 拼接落盘路径，含斜杠 run_id 直接落入分类目录；归档清单见 `runs/MANIFEST.json`。
+
 ---
 
 ## 8. 版本变更记录

@@ -207,3 +207,4 @@ id_ed25519*
 
 # Local probe driver (scp-only, not tracked)
 scripts/stage2_alpha_probe.sh
+runs_backup_20261218.tar.gz
